@@ -1,0 +1,449 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useIndiaClock } from "@/lib/use-india-clock";
+import {
+  CalendarDays,
+  CheckCircle2,
+  Clock3,
+  HeartPulse,
+  LoaderCircle,
+  ShieldCheck
+} from "lucide-react";
+
+type Booking = {
+  id: string;
+  booking_date: string;
+  slot_hour: number;
+  token_number: number | null;
+  status: string;
+  expires_at: string | null;
+};
+
+type ClinicData = {
+  bookings: Booking[];
+  state: {
+    current_serving_token: number;
+    is_open: boolean;
+  } | null;
+};
+
+const SLOT_HOURS = [10, 11, 12, 13, 14, 15, 16, 17, 18];
+const PAIN_TYPES = ["Mild", "Moderate", "Severe", "Chronic"];
+const PAID_STATUSES = new Set(["AWAITING_RECEPTIONIST", "CONFIRMED", "COMPLETED"]);
+
+function addDays(date: string, days: number): string {
+  const [year, month, day] = date.split("-").map(Number);
+  return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
+}
+
+function slotLabel(hour: number): string {
+  const format = (value: number) => {
+    const suffix = value >= 12 ? "PM" : "AM";
+    const display = value % 12 || 12;
+    return `${display}:00 ${suffix}`;
+  };
+  return `${format(hour)} – ${format(hour + 1)}`;
+}
+
+async function readJson(response: Response): Promise<Record<string, unknown>> {
+  const text = await response.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return { error: "The server returned an invalid response." };
+  }
+}
+
+async function loadRazorpay(): Promise<boolean> {
+  if (window.Razorpay) return true;
+  let script = document.querySelector<HTMLScriptElement>(
+    'script[src="https://checkout.razorpay.com/v1/checkout.js"]'
+  );
+  if (script?.dataset.loaded === "true" || script?.dataset.failed === "true") {
+    return Boolean(window.Razorpay);
+  }
+  if (!script) {
+    script = document.createElement("script");
+    script.src = "https://checkout.razorpay.com/v1/checkout.js";
+    script.async = true;
+    document.head.appendChild(script);
+  }
+  return new Promise((resolve) => {
+    script?.addEventListener(
+      "load",
+      () => {
+        if (script) script.dataset.loaded = "true";
+        resolve(Boolean(window.Razorpay));
+      },
+      { once: true }
+    );
+    script?.addEventListener(
+      "error",
+      () => {
+        if (script) script.dataset.failed = "true";
+        resolve(false);
+      },
+      { once: true }
+    );
+  });
+}
+
+export default function BookingPage() {
+  const clock = useIndiaClock();
+  const [selectedDate, setSelectedDate] = useState("");
+  const today = clock?.date || "";
+  const currentHour = clock?.hour ?? null;
+  const minimumDate =
+    clock && clock.hour >= 18 ? addDays(clock.date, 1) : clock?.date || "";
+  const serviceDate = selectedDate || minimumDate;
+  const [clinic, setClinic] = useState<ClinicData>({ bookings: [], state: null });
+  const [selectedSlot, setSelectedSlot] = useState<number | null>(null);
+  const [patientName, setPatientName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [place, setPlace] = useState("");
+  const [painType, setPainType] = useState("");
+  const [visitReason, setVisitReason] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+
+  const refresh = useCallback(async () => {
+    if (!serviceDate) return;
+    try {
+      const response = await fetch(`/api/clinic?date=${encodeURIComponent(serviceDate)}`, {
+        cache: "no-store"
+      });
+      const result = await readJson(response);
+      if (!response.ok) {
+        throw new Error(
+          typeof result.error === "string" ? result.error : "Clinic availability is unavailable."
+        );
+      }
+      setClinic({
+        bookings: Array.isArray(result.bookings) ? (result.bookings as Booking[]) : [],
+        state:
+          result.state && typeof result.state === "object"
+            ? (result.state as ClinicData["state"])
+            : null
+      });
+      setError("");
+    } catch {
+      setError("Clinic availability could not be loaded.");
+    } finally {
+      setLoading(false);
+    }
+  }, [serviceDate]);
+
+  useEffect(() => {
+    if (!serviceDate) return;
+    const first = window.setTimeout(() => void refresh(), 0);
+    const timer = window.setInterval(() => void refresh(), 20000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(timer);
+    };
+  }, [refresh, serviceDate]);
+
+  const occupiedByHour = useMemo(() => {
+    const result = new Map<number, number>();
+    for (const booking of clinic.bookings) {
+      if (!PAID_STATUSES.has(booking.status)) continue;
+      result.set(booking.slot_hour, (result.get(booking.slot_hour) || 0) + 1);
+    }
+    return result;
+  }, [clinic.bookings]);
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    setConfirmation("");
+    if (selectedSlot === null || !painType) {
+      setError("Choose an available time and pain type.");
+      return;
+    }
+    setSubmitting(true);
+    let pendingBookingId: string | null = null;
+    let paymentHandlerStarted = false;
+    try {
+      const response = await fetch("/api/clinic", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "CREATE_BOOKING",
+          bookingDate: serviceDate,
+          slotHour: selectedSlot,
+          patientName,
+          phone,
+          place,
+          painType,
+          visitReason
+        })
+      });
+      const result = await readJson(response);
+      if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "Booking failed.");
+      if (typeof result.bookingId !== "string") {
+        throw new Error("The server did not return a booking reference.");
+      }
+      pendingBookingId = result.bookingId;
+
+      const loaded = await loadRazorpay();
+      if (!loaded || !window.Razorpay) throw new Error("Razorpay checkout could not be loaded.");
+      if (
+        typeof result.keyId !== "string" ||
+        typeof result.orderId !== "string" ||
+        typeof result.amount !== "number"
+      ) {
+        throw new Error("Payment checkout details are incomplete.");
+      }
+      const checkout = new window.Razorpay({
+        key: result.keyId,
+        amount: result.amount,
+        currency: "INR",
+        name: "Goswamy Patti Kottu Center",
+        description: "Clinic appointment booking fee",
+        order_id: result.orderId,
+        prefill: { name: patientName, contact: `+91${phone}` },
+        theme: { color: "#117c6b" },
+        handler: async (response) => {
+          paymentHandlerStarted = true;
+          setSubmitting(true);
+          try {
+            const verifyResponse = await fetch("/api/clinic", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "VERIFY_PAYMENT",
+                bookingId: result.bookingId,
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature
+              })
+            });
+            const verification = await readJson(verifyResponse);
+            if (!verifyResponse.ok) {
+              throw new Error(
+                typeof verification.error === "string"
+                  ? verification.error
+                  : "Payment verification failed."
+              );
+            }
+            setConfirmation(
+              verification.paymentReview === true
+                ? (typeof verification.message === "string"
+                    ? verification.message
+                    : "Payment received. The clinic will contact you about your appointment.")
+                : "Payment verified. Your request is awaiting receptionist approval."
+            );
+            await refresh();
+          } catch (verificationError) {
+            setError(
+              verificationError instanceof Error
+                ? verificationError.message
+                : "Payment verification failed."
+            );
+          } finally {
+            setSubmitting(false);
+          }
+        },
+        modal: {
+          ondismiss: () => {
+            setSubmitting(false);
+            if (!paymentHandlerStarted && pendingBookingId) {
+              void cancelPendingBooking(pendingBookingId);
+            }
+          }
+        }
+      });
+      checkout.open();
+    } catch (bookingError) {
+      if (pendingBookingId && !paymentHandlerStarted) {
+        await cancelPendingBooking(pendingBookingId);
+      }
+      setError(bookingError instanceof Error ? bookingError.message : "Booking failed.");
+      setSubmitting(false);
+    }
+  }
+
+  async function cancelPendingBooking(bookingId: string): Promise<void> {
+    try {
+      await fetch("/api/clinic", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "CANCEL_PENDING", bookingId }),
+        keepalive: true
+      });
+    } catch (cancelError) {
+      console.error("Could not cancel dismissed payment reservation:", cancelError);
+    }
+  }
+
+  return (
+    <main className="mx-auto max-w-6xl px-4 pb-12 pt-5 sm:px-6">
+      <header className="flex items-center justify-between py-3">
+        <Link href="/" className="flex items-center gap-3">
+          <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-clinic-600 text-white">
+            <HeartPulse size={22} />
+          </span>
+          <span className="font-bold">Goswamy Patti Kottu Center</span>
+        </Link>
+        <Link href="/goswamy-desk" className="rounded-lg px-3 py-2 text-sm font-semibold text-slate-600 hover:bg-white">
+          Receptionist
+        </Link>
+      </header>
+
+      <section className="mt-7 rounded-[2rem] bg-clinic-900 p-6 text-white shadow-card sm:p-8">
+        <div className="flex flex-col justify-between gap-5 md:flex-row md:items-center">
+          <div>
+            <p className="inline-flex items-center gap-2 rounded-full bg-white/10 px-3 py-1.5 text-sm">
+              <span className={`h-2 w-2 rounded-full ${clinic.state?.is_open ? "bg-emerald-300" : "bg-amber-300"}`} />
+              Clinic {clinic.state?.is_open ? "open" : "closed"} · Goswamy Patti Kottu Center • Timings: 10:00 AM – 7:00 PM
+            </p>
+            <h1 className="mt-4 text-3xl font-bold">Book your visit at Goswamy Patti Kottu Center.</h1>
+          </div>
+          <div className="rounded-2xl border border-white/15 bg-white/10 px-5 py-4">
+            <p className="text-xs uppercase tracking-wider text-emerald-100/70">Now serving</p>
+            <p className="mt-1 text-2xl font-bold">Token #{clinic.state?.current_serving_token ?? 0}</p>
+          </div>
+        </div>
+      </section>
+
+      {confirmation && (
+        <div role="status" className="mt-6 flex items-start gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 p-5 text-emerald-900">
+          <CheckCircle2 className="mt-0.5 shrink-0" size={21} />
+          <div>
+            <p className="font-bold">Booking success</p>
+            <p className="mt-1 text-sm">{confirmation}</p>
+            <Link href="/goswamy-desk" className="mt-2 inline-block text-sm font-bold underline">Open receptionist dashboard</Link>
+          </div>
+        </div>
+      )}
+
+      <div className="mt-7 grid gap-6 lg:grid-cols-[1.05fr_0.95fr]">
+        <section className="rounded-[1.75rem] border border-slate-100 bg-white p-5 shadow-card sm:p-8">
+          <p className="text-sm font-bold uppercase tracking-[0.16em] text-clinic-600">Step 1</p>
+          <h2 className="mt-2 text-2xl font-bold">Pick a time</h2>
+          <label htmlFor="appointment-date" className="mt-5 block text-sm font-semibold">Appointment date</label>
+          <input
+            id="appointment-date"
+            type="date"
+            min={minimumDate || undefined}
+            value={serviceDate}
+            onChange={(event) => {
+              setSelectedDate(event.target.value);
+              setSelectedSlot(null);
+              setClinic({ bookings: [], state: null });
+              setLoading(true);
+              setConfirmation("");
+            }}
+            className="mt-2 w-full rounded-xl border border-slate-200 px-4 py-3"
+          />
+          <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3">
+            {SLOT_HOURS.map((hour) => {
+              const occupied = occupiedByHour.get(hour) || 0;
+              const remaining = Math.max(0, 5 - occupied);
+              const selected = selectedSlot === hour;
+              const pastToday =
+                serviceDate === today &&
+                currentHour !== null &&
+                currentHour >= hour;
+              const disabled =
+                loading ||
+                currentHour === null ||
+                Boolean(error) ||
+                remaining === 0 ||
+                pastToday;
+              return (
+                <button
+                  key={hour}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => setSelectedSlot(hour)}
+                  aria-pressed={selected}
+                  className={`min-h-24 rounded-xl border p-3 text-left ${
+                    disabled
+                      ? "cursor-not-allowed border-slate-100 bg-slate-50 text-slate-400"
+                      : selected
+                        ? "border-clinic-600 bg-clinic-50 ring-2 ring-clinic-100"
+                        : "border-slate-200 hover:border-clinic-300"
+                  }`}
+                >
+                  <span className="block text-sm font-bold">{slotLabel(hour)}</span>
+                  <span className="mt-1 block text-xs">
+                    {loading
+                      ? "Checking availability…"
+                      : error || remaining === 0 || pastToday
+                        ? "Unavailable"
+                        : `${remaining} of 5 tokens left`}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {loading && (
+            <p className="mt-4 flex items-center gap-2 text-sm text-clinic-600">
+              <LoaderCircle className="animate-spin" size={16} /> Checking availability…
+            </p>
+          )}
+        </section>
+
+        <section className="rounded-[1.75rem] border border-slate-100 bg-white p-5 shadow-card sm:p-8">
+          <p className="text-sm font-bold uppercase tracking-[0.16em] text-clinic-600">Step 2</p>
+          <h2 className="mt-2 text-2xl font-bold">Your details</h2>
+          <form onSubmit={submit} className="mt-5 space-y-4">
+            <div>
+              <label htmlFor="patient-name" className="text-sm font-semibold">Patient Full Name</label>
+              <input id="patient-name" required minLength={2} value={patientName} onChange={(event) => setPatientName(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3" placeholder="Full name" />
+            </div>
+            <div>
+              <label htmlFor="phone" className="text-sm font-semibold">WhatsApp Phone (+91)</label>
+              <div className="mt-1.5 flex rounded-xl border border-slate-200">
+                <span className="flex items-center border-r px-3 text-sm font-semibold">+91</span>
+                <input id="phone" required inputMode="numeric" pattern="[6-9][0-9]{9}" maxLength={10} value={phone} onChange={(event) => setPhone(event.target.value.replace(/\D/g, "").slice(0, 10))} className="min-w-0 flex-1 px-4 py-3 outline-none" placeholder="10-digit mobile number" />
+              </div>
+            </div>
+            <div>
+              <label htmlFor="patient-place" className="text-sm font-semibold">Place / Village / Town</label>
+              <input
+                id="patient-place"
+                required
+                minLength={2}
+                maxLength={150}
+                value={place}
+                onChange={(event) => setPlace(event.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3"
+                placeholder="Place / Village / Town (e.g., Jakkampudi, Vijayawada)"
+              />
+            </div>
+            <div>
+              <label htmlFor="pain-type" className="text-sm font-semibold">Pain Type</label>
+              <select id="pain-type" required value={painType} onChange={(event) => setPainType(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3">
+                <option value="">Select pain level</option>
+                {PAIN_TYPES.map((type) => <option key={type}>{type}</option>)}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="visit-reason" className="text-sm font-semibold">Visit Reason</label>
+              <textarea id="visit-reason" required minLength={2} rows={3} value={visitReason} onChange={(event) => setVisitReason(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3" />
+            </div>
+            {error && <p role="alert" className="rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700">{error}</p>}
+            <button type="submit" disabled={submitting || selectedSlot === null} className="flex w-full items-center justify-center gap-2 rounded-xl bg-clinic-600 px-5 py-3.5 font-semibold text-white disabled:bg-slate-300">
+              {submitting ? <><LoaderCircle className="animate-spin" size={18} /> Processing…</> : "Continue to ₹11 payment"}
+            </button>
+            <p className="flex items-center justify-center gap-2 text-xs text-slate-500">
+              <ShieldCheck size={15} /> Secure booking and live queue
+            </p>
+          </form>
+        </section>
+      </div>
+
+      <footer className="mt-8 border-t border-slate-200 py-5 text-xs text-slate-500">
+        <div className="flex items-center gap-2"><CalendarDays size={14} /> Goswamy Patti Kottu Center</div>
+        <div className="mt-1 flex items-center gap-2"><Clock3 size={14} /> Goswamy Patti Kottu Center • Timings: 10:00 AM – 7:00 PM</div>
+      </footer>
+    </main>
+  );
+}
