@@ -31,6 +31,9 @@ type ClinicData = {
 
 const SLOT_HOURS = [10, 11, 12, 13, 14, 15, 16, 17, 18];
 const PAIN_TYPES = ["Mild", "Moderate", "Severe", "Chronic"];
+const GENDER_OPTIONS = ["Male", "Female", "Other"];
+const PAIN_DURATION_OPTIONS = ["Today", "2–5 Days", "1–4 Weeks", "Months/Chronic"];
+const VISIT_TYPE_OPTIONS = ["First Visit", "Follow-up"];
 const PAID_STATUSES = new Set(["AWAITING_RECEPTIONIST", "CONFIRMED", "COMPLETED"]);
 
 function addDays(date: string, days: number): string {
@@ -104,12 +107,18 @@ export default function BookingPage() {
   const [patientName, setPatientName] = useState("");
   const [phone, setPhone] = useState("");
   const [place, setPlace] = useState("");
+  const [age, setAge] = useState("");
+  const [gender, setGender] = useState("");
+  const [painDuration, setPainDuration] = useState("");
+  const [visitType, setVisitType] = useState("");
   const [painType, setPainType] = useState("");
   const [visitReason, setVisitReason] = useState("");
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [confirmation, setConfirmation] = useState("");
+  const [confirmedToken, setConfirmedToken] = useState<number | null>(null);
+  const [confirmedBookingId, setConfirmedBookingId] = useState("");
 
   const refresh = useCallback(async () => {
     if (!serviceDate) return;
@@ -141,7 +150,7 @@ export default function BookingPage() {
   useEffect(() => {
     if (!serviceDate) return;
     const first = window.setTimeout(() => void refresh(), 0);
-    const timer = window.setInterval(() => void refresh(), 20000);
+    const timer = window.setInterval(() => void refresh(), 15000);
     return () => {
       window.clearTimeout(first);
       window.clearInterval(timer);
@@ -161,8 +170,20 @@ export default function BookingPage() {
     event.preventDefault();
     setError("");
     setConfirmation("");
-    if (selectedSlot === null || !painType) {
-      setError("Choose an available time and pain type.");
+    setConfirmedToken(null);
+    setConfirmedBookingId("");
+    const parsedAge = Number(age);
+    if (
+      selectedSlot === null ||
+      !painType ||
+      !gender ||
+      !painDuration ||
+      !visitType ||
+      !Number.isInteger(parsedAge) ||
+      parsedAge < 1 ||
+      parsedAge > 115
+    ) {
+      setError("Choose an available time and complete all patient details.");
       return;
     }
     setSubmitting(true);
@@ -179,6 +200,10 @@ export default function BookingPage() {
           patientName,
           phone,
           place,
+          age: parsedAge,
+          gender,
+          painDuration,
+          visitType,
           painType,
           visitReason
         })
@@ -189,6 +214,7 @@ export default function BookingPage() {
         throw new Error("The server did not return a booking reference.");
       }
       pendingBookingId = result.bookingId;
+      setConfirmedBookingId(result.bookingId);
 
       const loaded = await loadRazorpay();
       if (!loaded || !window.Razorpay) throw new Error("Razorpay checkout could not be loaded.");
@@ -231,13 +257,21 @@ export default function BookingPage() {
                   : "Payment verification failed."
               );
             }
-            setConfirmation(
-              verification.paymentReview === true
-                ? (typeof verification.message === "string"
-                    ? verification.message
-                    : "Payment received. The clinic will contact you about your appointment.")
-                : "Payment verified. Your request is awaiting receptionist approval."
-            );
+            if (
+              typeof verification.tokenNumber === "number" &&
+              verification.tokenNumber >= 1
+            ) {
+              setConfirmedToken(verification.tokenNumber);
+              setConfirmation("");
+            } else {
+              setConfirmation(
+                verification.paymentReview === true
+                  ? (typeof verification.message === "string"
+                      ? verification.message
+                      : "Payment received. The clinic will contact you about your appointment.")
+                  : "Payment verified. Your request is awaiting receptionist approval."
+              );
+            }
             await refresh();
           } catch (verificationError) {
             setError(
@@ -311,6 +345,22 @@ export default function BookingPage() {
         </div>
       </section>
 
+      {confirmedToken !== null && (
+        <div role="status" className="mt-6 rounded-2xl border-2 border-emerald-300 bg-emerald-50 p-6 text-emerald-950 shadow-card">
+          <div className="flex items-start gap-3">
+            <CheckCircle2 className="mt-0.5 shrink-0 text-emerald-600" size={25} />
+            <div>
+              <p className="text-sm font-bold uppercase tracking-[0.14em] text-emerald-700">Payment confirmed</p>
+              <p className="mt-2 text-3xl font-bold">Your Token Number is #{confirmedToken}</p>
+              <p className="mt-2 text-sm">Your appointment is confirmed. Follow the live queue below.</p>
+              <Link href={`/track/${confirmedBookingId}`} className="mt-3 inline-block font-bold underline">
+                Open live tracker
+              </Link>
+            </div>
+          </div>
+        </div>
+      )}
+
       {confirmation && (
         <div role="status" className="mt-6 flex items-start gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 p-5 text-emerald-900">
           <CheckCircle2 className="mt-0.5 shrink-0" size={21} />
@@ -338,6 +388,7 @@ export default function BookingPage() {
               setClinic({ bookings: [], state: null });
               setLoading(true);
               setConfirmation("");
+              setConfirmedToken(null);
             }}
             className="mt-2 w-full rounded-xl border border-slate-200 px-4 py-3"
           />
@@ -399,6 +450,21 @@ export default function BookingPage() {
               <input id="patient-name" required minLength={2} value={patientName} onChange={(event) => setPatientName(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3" placeholder="Full name" />
             </div>
             <div>
+              <label htmlFor="patient-age" className="text-sm font-semibold">Age / వయస్సు</label>
+              <input
+                id="patient-age"
+                required
+                type="number"
+                min={1}
+                max={115}
+                inputMode="numeric"
+                value={age}
+                onChange={(event) => setAge(event.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3"
+                placeholder="Age"
+              />
+            </div>
+            <div>
               <label htmlFor="phone" className="text-sm font-semibold">WhatsApp Phone (+91)</label>
               <div className="mt-1.5 flex rounded-xl border border-slate-200">
                 <span className="flex items-center border-r px-3 text-sm font-semibold">+91</span>
@@ -418,6 +484,66 @@ export default function BookingPage() {
                 placeholder="Place / Village / Town (e.g., Jakkampudi, Vijayawada)"
               />
             </div>
+            <fieldset>
+              <legend className="text-sm font-semibold">Gender / లింగం</legend>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {GENDER_OPTIONS.map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    onClick={() => setGender(option)}
+                    aria-pressed={gender === option}
+                    className={`rounded-full border px-4 py-2 text-sm font-semibold ${
+                      gender === option
+                        ? "border-clinic-600 bg-clinic-50 text-clinic-700"
+                        : "border-slate-200 text-slate-600"
+                    }`}
+                  >
+                    {option}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend className="text-sm font-semibold">Pain Duration / నొప్పి వ్యవధి</legend>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                {PAIN_DURATION_OPTIONS.map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    onClick={() => setPainDuration(option)}
+                    aria-pressed={painDuration === option}
+                    className={`rounded-xl border px-3 py-2.5 text-sm font-semibold ${
+                      painDuration === option
+                        ? "border-clinic-600 bg-clinic-50 text-clinic-700"
+                        : "border-slate-200 text-slate-600"
+                    }`}
+                  >
+                    {option}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend className="text-sm font-semibold">Visit Type / సందర్శన రకం</legend>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                {VISIT_TYPE_OPTIONS.map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    onClick={() => setVisitType(option)}
+                    aria-pressed={visitType === option}
+                    className={`rounded-xl border px-3 py-2.5 text-sm font-semibold ${
+                      visitType === option
+                        ? "border-clinic-600 bg-clinic-50 text-clinic-700"
+                        : "border-slate-200 text-slate-600"
+                    }`}
+                  >
+                    {option}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
             <div>
               <label htmlFor="pain-type" className="text-sm font-semibold">Pain Type</label>
               <select id="pain-type" required value={painType} onChange={(event) => setPainType(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3">

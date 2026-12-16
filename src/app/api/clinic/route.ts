@@ -16,6 +16,10 @@ type Booking = {
   patient_name: string;
   phone: string;
   place: string;
+  age: number | null;
+  gender: string;
+  pain_duration: string;
+  visit_type: string;
   pain_type: "Mild" | "Moderate" | "Severe" | "Chronic";
   visit_reason: string;
   razorpay_order_id: string | null;
@@ -29,6 +33,7 @@ type ClinicState = {
   current_serving_token: number;
   doctor_delay_mins: number;
   is_open: boolean;
+  auto_approve: boolean;
 };
 
 function json(body: unknown, status = 200) {
@@ -112,6 +117,10 @@ function scheduleGoogleSheetEvent(event: GoogleSheetEvent, booking: Booking): vo
             patient_name: booking.patient_name,
             phone: booking.phone,
             place: booking.place,
+            age: booking.age,
+            gender: booking.gender,
+            pain_duration: booking.pain_duration,
+            visit_type: booking.visit_type,
             pain_type: booking.pain_type,
             visit_reason: booking.visit_reason,
             razorpay_payment_id: booking.razorpay_payment_id
@@ -253,6 +262,10 @@ function normalizeBooking(raw: Record<string, unknown>): Booking {
       typeof raw.token_number === "number" ? raw.token_number : null,
     patient_name: safeText(raw.patient_name || raw.p_name),
     phone: safeText(raw.phone),
+    age: typeof raw.age === "number" ? raw.age : null,
+    gender: safeText(raw.gender),
+    pain_duration: safeText(raw.pain_duration),
+    visit_type: safeText(raw.visit_type || "First Visit"),
     pain_type:
       raw.pain_type === "Mild" ||
       raw.pain_type === "Moderate" ||
@@ -343,7 +356,9 @@ export async function GET(request: Request) {
           ? rawState.doctor_delay_mins
           : 0,
       is_open:
-        typeof rawState?.is_open === "boolean" ? rawState.is_open : true
+        typeof rawState?.is_open === "boolean" ? rawState.is_open : true,
+      auto_approve:
+        typeof rawState?.auto_approve === "boolean" ? rawState.auto_approve : true
     };
 
     const responseBookings = isAdmin
@@ -363,7 +378,8 @@ export async function GET(request: Request) {
         id: 1,
         current_serving_token: 0,
         doctor_delay_mins: 0,
-        is_open: true
+        is_open: true,
+        auto_approve: true
       } as ClinicState
     });
   }
@@ -429,6 +445,10 @@ export async function POST(request: Request) {
       const patientName = safeText(body.patientName).trim();
       const phone = normalizePhone(safeText(body.phone));
       const place = safeText(body.place).trim();
+      const age = Number(body.age);
+      const gender = safeText(body.gender);
+      const painDuration = safeText(body.painDuration);
+      const visitType = safeText(body.visitType);
       const painType = safeText(body.painType);
       const visitReason = safeText(body.visitReason).trim();
 
@@ -443,6 +463,18 @@ export async function POST(request: Request) {
       }
       if (place.length < 2 || place.length > 150) {
         return json({ error: "Enter a place between 2 and 150 characters." }, 400);
+      }
+      if (!Number.isInteger(age) || age < 1 || age > 115) {
+        return json({ error: "Enter a valid age between 1 and 115." }, 400);
+      }
+      if (!["Male", "Female", "Other"].includes(gender)) {
+        return json({ error: "Choose a valid gender." }, 400);
+      }
+      if (!["Today", "2–5 Days", "1–4 Weeks", "Months/Chronic"].includes(painDuration)) {
+        return json({ error: "Choose a valid pain duration." }, 400);
+      }
+      if (!["First Visit", "Follow-up"].includes(visitType)) {
+        return json({ error: "Choose a valid visit type." }, 400);
       }
       if (!/^\d{10}$/.test(phone)) {
         return json({ error: "Enter a valid 10-digit WhatsApp number." }, 400);
@@ -500,39 +532,19 @@ export async function POST(request: Request) {
       }
 
       const createLockedBooking = async () => {
-        let response = await supabase.rpc("create_locked_booking", {
-          p_date: bookingDate,
-          p_hour: slotHour,
-          p_name: patientName,
+        return supabase.rpc("create_locked_booking", {
+          p_service_date: bookingDate,
+          p_slot_index: slotHour - 10,
+          p_patient_name: patientName,
           p_phone: toClinicPhone(phone),
-          p_pain: painType,
-          p_reason: visitReason,
-          p_place: place
+          p_pain_type: painType,
+          p_visit_reason: visitReason,
+          p_place: place,
+          p_age: age,
+          p_gender: gender,
+          p_pain_duration: painDuration,
+          p_visit_type: visitType
         });
-        let legacyFunctionWithoutPlace = false;
-        if (response.error?.code === "PGRST202") {
-          response = await supabase.rpc("create_locked_booking", {
-            p_service_date: bookingDate,
-            p_slot_index: slotHour - 10,
-            p_patient_name: patientName,
-            p_phone: toClinicPhone(phone),
-            p_pain_type: painType,
-            p_visit_reason: visitReason,
-            p_place: place
-          });
-          if (response.error?.code === "PGRST202") {
-            response = await supabase.rpc("create_locked_booking", {
-              p_service_date: bookingDate,
-              p_slot_index: slotHour - 10,
-              p_patient_name: patientName,
-              p_phone: toClinicPhone(phone),
-              p_pain_type: painType,
-              p_visit_reason: visitReason
-            });
-            legacyFunctionWithoutPlace = !response.error;
-          }
-        }
-        return { ...response, legacyFunctionWithoutPlace };
       };
 
       let rpcResponse = await createLockedBooking();
@@ -584,30 +596,6 @@ export async function POST(request: Request) {
       const bookingId = bookingIdFromRpc(rpcResult);
       if (!bookingId) {
         return json({ error: "Slot was reserved but no booking ID was returned." }, 500);
-      }
-
-      if (rpcResponse.legacyFunctionWithoutPlace) {
-        const { data: updatedBooking, error: placeUpdateError } = await supabase
-          .from("bookings")
-          .update({ place })
-          .eq("id", bookingId)
-          .eq("status", "PAYMENT_PENDING")
-          .select("id")
-          .limit(1);
-        if (placeUpdateError || !updatedBooking?.length) {
-          if (placeUpdateError) {
-            console.error("Could not save booking place:", placeUpdateError);
-          }
-          const { error: cleanupError } = await supabase
-            .from("bookings")
-            .delete()
-            .eq("id", bookingId)
-            .eq("status", "PAYMENT_PENDING");
-          if (cleanupError) {
-            console.error("Could not remove reservation after place save failure:", cleanupError);
-          }
-          return json({ error: "Booking location storage is not ready. Apply the latest clinic schema." }, 503);
-        }
       }
 
       try {
@@ -699,6 +687,27 @@ export async function POST(request: Request) {
       if (!storedOrderId || storedOrderId !== razorpayOrderId) {
         return json({ error: "Payment order does not belong to this booking." }, 400);
       }
+
+      const stateResult = await supabase
+        .from("clinic_state")
+        .select("auto_approve")
+        .eq("service_date", booking.booking_date)
+        .maybeSingle();
+      if (
+        stateResult.error &&
+        stateResult.error.code !== "42703" &&
+        stateResult.error.code !== "PGRST204"
+      ) {
+        console.error("Could not read automatic approval setting:", stateResult.error);
+        return json({ error: "Could not verify the payment setting." }, 500);
+      }
+      const autoApprove =
+        stateResult.error?.code === "42703" || stateResult.error?.code === "PGRST204"
+          ? true
+          : typeof stateResult.data?.auto_approve === "boolean"
+            ? stateResult.data.auto_approve
+            : true;
+
       if (booking.status !== "PAYMENT_PENDING") {
         if (
           booking.status === "PAYMENT_REVIEW" &&
@@ -717,7 +726,13 @@ export async function POST(request: Request) {
           booking.razorpay_payment_id === razorpayPaymentId
         ) {
           scheduleGoogleSheetEvent("payment_verified", booking);
-          return json({ success: true, alreadyVerified: true, bookingId });
+          return json({
+            success: true,
+            alreadyVerified: true,
+            bookingId,
+            tokenNumber: booking.token_number,
+            autoApproved: booking.status === "CONFIRMED" && autoApprove
+          });
         }
         return json({ error: "This booking is no longer awaiting payment." }, 409);
       }
@@ -833,6 +848,37 @@ export async function POST(request: Request) {
         }
       }
 
+      if (verifiedBooking.status === "CONFIRMED" && verifiedBooking.token_number !== null) {
+        scheduleGoogleSheetEvent("token_confirmed", verifiedBooking);
+        const tokenConfirmed = await sendWhatsAppMessage({
+          phone: verifiedBooking.phone,
+          templateName:
+            process.env.WHATSAPP_TOKEN_CONFIRMED_TEMPLATE || "clinic_token_confirmed",
+          fallbackText: `Your clinic visit is confirmed. Token #${verifiedBooking.token_number}, ${verifiedBooking.booking_date}, ${verifiedBooking.slot_hour}:00–${verifiedBooking.slot_hour + 1}:00.`,
+          variables: [
+            verifiedBooking.patient_name,
+            String(verifiedBooking.token_number),
+            verifiedBooking.booking_date,
+            `${verifiedBooking.slot_hour}:00–${verifiedBooking.slot_hour + 1}:00`
+          ]
+        });
+        if (tokenConfirmed) {
+          const { error: confirmationSaveError } = await supabase
+            .from("bookings")
+            .update({ confirmation_sent_at: new Date().toISOString() })
+            .eq("id", bookingId);
+          if (confirmationSaveError) {
+            console.error("Could not record sent token confirmation:", confirmationSaveError);
+          }
+        }
+        return json({
+          success: true,
+          bookingId,
+          tokenNumber: verifiedBooking.token_number,
+          autoApproved: autoApprove
+        });
+      }
+
       return paymentNeedsReview
         ? json(
             {
@@ -913,7 +959,10 @@ export async function POST(request: Request) {
 
       await sendWhatsAppMessage({
         phone: booking.phone,
-        templateName: process.env.WHATSAPP_CONFIRM_TEMPLATE || "clinic_token_confirmation",
+        templateName:
+          process.env.WHATSAPP_TOKEN_CONFIRMED_TEMPLATE ||
+          process.env.WHATSAPP_CONFIRM_TEMPLATE ||
+          "clinic_token_confirmed",
         fallbackText: `Your clinic visit is confirmed. Token #${booking.token_number}, ${booking.booking_date}, ${booking.slot_hour}:00–${booking.slot_hour + 1}:00.`,
         variables: [
           booking.patient_name,
@@ -924,6 +973,30 @@ export async function POST(request: Request) {
       });
 
       return json({ booking });
+    }
+
+    if (action === "TOGGLE_AUTO_APPROVE") {
+      if (!(await hasAdminSession())) {
+        return json({ error: "Receptionist login required." }, 401);
+      }
+      const date = safeText(body.date);
+      const enabled = body.enabled;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || typeof enabled !== "boolean") {
+        return json({ error: "A valid date and auto-approve value are required." }, 400);
+      }
+
+      const { error: toggleError } = await supabase
+        .from("clinic_state")
+        .upsert(
+          { service_date: date, auto_approve: enabled, updated_at: new Date().toISOString() },
+          { onConflict: "service_date" }
+        );
+      if (toggleError) {
+        console.error("Could not toggle automatic approval:", toggleError);
+        return json({ error: "Could not update automatic approval." }, 500);
+      }
+
+      return json({ success: true, autoApprove: enabled });
     }
 
     if (action === "ADVANCE_QUEUE") {

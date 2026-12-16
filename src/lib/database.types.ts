@@ -5,6 +5,10 @@ export type BookingRow = {
   patient_name: string;
   phone: string;
   place: string;
+  age: number | null;
+  gender: string;
+  pain_duration: string;
+  visit_type: string;
   pain_type: "Mild" | "Moderate" | "Severe" | "Chronic";
   visit_reason: string;
   status: "PAYMENT_PENDING" | "AWAITING_RECEPTIONIST" | "CONFIRMED" | "COMPLETED";
@@ -26,24 +30,30 @@ export type Database = {
     Tables: {
       bookings: Table<BookingRow>;
       clinic_state: Table<{
-        id: number;
+        service_date: string;
         current_serving_token: number;
-        doctor_delay_mins: number;
-        is_open: boolean;
+        next_token_number: number;
+        auto_approve: boolean;
+        updated_at: string;
       }>;
     };
     Views: Record<string, never>;
     Functions: {
       create_locked_booking: {
         Args: {
-          p_date: string;
-          p_hour: number;
-          p_name: string;
+          p_service_date: string;
+          p_slot_index: number;
+          p_patient_name: string;
           p_phone: string;
-          p_pain: string;
-          p_reason: string;
+          p_pain_type: string;
+          p_visit_reason: string;
+          p_place: string;
+          p_age: number;
+          p_gender: string;
+          p_pain_duration: string;
+          p_visit_type: string;
         };
-        Returns: string;
+        Returns: BookingRow;
       };
     };
     Enums: Record<string, never>;

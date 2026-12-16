@@ -21,6 +21,10 @@ type Booking = {
   patient_name: string;
   phone: string;
   place: string;
+  age: number | null;
+  gender: string;
+  pain_duration: string;
+  visit_type: string;
   pain_type: string;
   visit_reason: string;
   status: string;
@@ -31,6 +35,7 @@ type ClinicState = {
   current_serving_token: number;
   doctor_delay_mins: number;
   is_open: boolean;
+  auto_approve: boolean;
 };
 
 async function readJson(response: Response): Promise<Record<string, unknown>> {
@@ -110,7 +115,7 @@ export default function ReceptionistPage() {
     if (!authenticated) return;
     if (!serviceDate) return;
     const first = window.setTimeout(() => void refresh(), 0);
-    const timer = window.setInterval(() => void refresh(), 10000);
+    const timer = window.setInterval(() => void refresh(), 15000);
     return () => {
       window.clearTimeout(first);
       window.clearInterval(timer);
@@ -195,6 +200,40 @@ export default function ReceptionistPage() {
     }
   }
 
+  async function toggleAutoApprove() {
+    const enabled = !(state?.auto_approve ?? true);
+    setBusy("autoApprove");
+    setError("");
+    setNotice("");
+    try {
+      await postAction({
+        action: "TOGGLE_AUTO_APPROVE",
+        date: serviceDate,
+        enabled
+      });
+      setState((current) =>
+        current
+          ? { ...current, auto_approve: enabled }
+          : {
+              id: 1,
+              current_serving_token: 0,
+              doctor_delay_mins: 0,
+              is_open: true,
+              auto_approve: enabled
+            }
+      );
+      setNotice(`Automatic token approval is now ${enabled ? "ON" : "OFF"}.`);
+    } catch (toggleError) {
+      setError(
+        toggleError instanceof Error
+          ? toggleError.message
+          : "Could not update automatic approval."
+      );
+    } finally {
+      setBusy("");
+    }
+  }
+
   async function logout() {
     try {
       await fetch("/api/clinic", {
@@ -266,9 +305,29 @@ export default function ReceptionistPage() {
             <span className="block text-xs text-slate-500">Receptionist command center</span>
           </span>
         </Link>
-        <button type="button" onClick={() => void logout()} className="text-sm font-semibold text-slate-600">
-          Sign out
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => void toggleAutoApprove()}
+            disabled={busy === "autoApprove"}
+            aria-pressed={state?.auto_approve ?? true}
+            className={`inline-flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-bold ${
+              state?.auto_approve ?? true
+                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                : "border-slate-200 bg-slate-100 text-slate-600"
+            }`}
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                state?.auto_approve ?? true ? "bg-emerald-500" : "bg-slate-400"
+              }`}
+            />
+            Auto-Approve: {state?.auto_approve ?? true ? "ON" : "OFF"}
+          </button>
+          <button type="button" onClick={() => void logout()} className="text-sm font-semibold text-slate-600">
+            Sign out
+          </button>
+        </div>
       </header>
 
       <section className="mt-6 rounded-[1.75rem] bg-clinic-900 p-6 text-white shadow-card">
@@ -322,6 +381,11 @@ export default function ReceptionistPage() {
                   <h3 className="text-lg font-bold">{booking.patient_name}</h3>
                   <p className="mt-2 text-sm text-slate-700">{booking.phone} · Slot {booking.slot_hour}:00–{booking.slot_hour + 1}:00 · {booking.pain_type} pain</p>
                   <p className="mt-1 flex items-center gap-1 font-semibold text-clinic-700"><MapPin size={15} /> Place: {booking.place || "Not provided"}</p>
+                  <p className="mt-1 text-sm text-slate-700">
+                    Age: {booking.age ?? "—"} · Gender: {booking.gender || "—"} ·
+                    Pain duration: {booking.pain_duration || "—"} ·
+                    Visit: {booking.visit_type || "First Visit"}
+                  </p>
                   <p className="mt-2 text-sm text-slate-700">{booking.visit_reason}</p>
                 </div>
                 <button type="button" onClick={() => void confirmToken(booking.id)} disabled={busy === booking.id} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-clinic-600 px-4 py-3 font-semibold text-white disabled:bg-slate-300">
@@ -343,6 +407,10 @@ export default function ReceptionistPage() {
                 <th className="px-4 py-3">Token</th>
                 <th className="px-4 py-3">Slot</th>
                 <th className="px-4 py-3">Patient Name</th>
+                <th className="px-4 py-3">Age</th>
+                <th className="px-4 py-3">Gender</th>
+                <th className="px-4 py-3">Pain Duration</th>
+                <th className="px-4 py-3">Visit Type</th>
                 <th className="px-4 py-3">Place</th>
                 <th className="px-4 py-3">Pain &amp; Reason</th>
                 <th className="px-4 py-3">Phone</th>
@@ -350,12 +418,16 @@ export default function ReceptionistPage() {
             </thead>
             <tbody>
               {confirmed.length === 0 ? (
-                <tr><td colSpan={6} className="px-4 py-8 text-center text-slate-500">{loadingData ? "Loading confirmed tokens…" : "No confirmed tokens for this date."}</td></tr>
+                <tr><td colSpan={10} className="px-4 py-8 text-center text-slate-500">{loadingData ? "Loading confirmed tokens…" : "No confirmed tokens for this date."}</td></tr>
               ) : confirmed.map((booking) => (
                 <tr key={booking.id} className="border-t border-slate-100">
                   <td className="px-4 py-4 font-bold text-clinic-700">#{booking.token_number}</td>
                   <td className="px-4 py-4">{booking.slot_hour}:00–{booking.slot_hour + 1}:00</td>
                   <td className="px-4 py-4 font-semibold">{booking.patient_name}</td>
+                  <td className="px-4 py-4">{booking.age ?? "—"}</td>
+                  <td className="px-4 py-4">{booking.gender || "—"}</td>
+                  <td className="px-4 py-4">{booking.pain_duration || "—"}</td>
+                  <td className="px-4 py-4">{booking.visit_type || "First Visit"}</td>
                   <td className="px-4 py-4">{booking.place || "—"}</td>
                   <td className="px-4 py-4">{booking.pain_type} · {booking.visit_reason}</td>
                   <td className="px-4 py-4">{booking.phone}</td>

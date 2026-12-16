@@ -6,6 +6,7 @@ create table if not exists public.clinic_state (
     check (current_serving_token between 0 and 45),
   next_token_number integer not null default 1
     check (next_token_number between 1 and 46),
+  auto_approve boolean not null default true,
   updated_at timestamptz not null default now()
 );
 
@@ -16,6 +17,10 @@ create table if not exists public.bookings (
   patient_name text not null check (char_length(patient_name) between 2 and 100),
   phone text not null check (phone ~ '^\+91[6-9][0-9]{9}$'),
   place text not null default '',
+  age integer,
+  gender text not null default '',
+  pain_duration text not null default '',
+  visit_type text not null default 'First Visit',
   pain_type text not null check (pain_type in ('Mild', 'Moderate', 'Severe', 'Chronic')),
   visit_reason text not null check (char_length(visit_reason) between 2 and 500),
   status text not null default 'PAYMENT_PENDING',
@@ -41,6 +46,16 @@ create table if not exists public.bookings (
 
 alter table public.bookings
   add column if not exists place text not null default '';
+alter table public.bookings
+  add column if not exists age integer;
+alter table public.bookings
+  add column if not exists gender text not null default '';
+alter table public.bookings
+  add column if not exists pain_duration text not null default '';
+alter table public.bookings
+  add column if not exists visit_type text not null default 'First Visit';
+alter table public.clinic_state
+  add column if not exists auto_approve boolean not null default true;
 
 create index if not exists bookings_slot_status_idx
   on public.bookings (service_date, slot_index, status);
@@ -86,7 +101,8 @@ create trigger booking_awaiting_signal
   after update of status on public.bookings
   for each row execute function public.publish_awaiting_receptionist_signal();
 
-drop function if exists public.create_locked_booking(date, integer, text, text, text, text);
+drop function if exists public.create_locked_booking(date, integer, text, text, text, text, text);
+drop function if exists public.create_locked_booking(date, integer, text, text, text, text, text, integer, text, text, text);
 
 create or replace function public.create_locked_booking(
   p_service_date date,
@@ -95,7 +111,11 @@ create or replace function public.create_locked_booking(
   p_phone text,
   p_pain_type text,
   p_visit_reason text,
-  p_place text default ''
+  p_place text default '',
+  p_age integer default null,
+  p_gender text default '',
+  p_pain_duration text default '',
+  p_visit_type text default 'First Visit'
 )
 returns public.bookings
 language plpgsql
@@ -166,12 +186,15 @@ begin
   end if;
 
   insert into public.bookings (
-    service_date, slot_index, patient_name, phone, place, pain_type, visit_reason,
-    status, payment_pending_expires_at
+    service_date, slot_index, patient_name, phone, place, age, gender,
+    pain_duration, visit_type, pain_type, visit_reason, status,
+    payment_pending_expires_at
   ) values (
     p_service_date, p_slot_index, trim(p_patient_name), p_phone,
-    trim(coalesce(p_place, '')), p_pain_type, trim(p_visit_reason),
-    'PAYMENT_PENDING', now() + interval '5 minutes'
+    trim(coalesce(p_place, '')), p_age, trim(coalesce(p_gender, '')),
+    trim(coalesce(p_pain_duration, '')),
+    trim(coalesce(p_visit_type, 'First Visit')), p_pain_type,
+    trim(p_visit_reason), 'PAYMENT_PENDING', now() + interval '5 minutes'
   )
   returning * into v_booking;
 
@@ -290,9 +313,12 @@ set search_path = public, pg_temp
 as $$
 declare
   v_booking public.bookings;
+  v_state public.clinic_state;
   v_paid_count integer;
+  v_confirmed_count integer;
   v_normalized_phone text;
   v_duplicate_phone boolean;
+  v_next_token integer;
 begin
   select * into v_booking
     from public.bookings
@@ -353,9 +379,47 @@ begin
      and id <> v_booking.id
      and status in ('AWAITING_RECEPTIONIST', 'CONFIRMED', 'COMPLETED');
 
+  insert into public.clinic_state (service_date)
+    values (v_booking.service_date)
+    on conflict (service_date) do nothing;
+
+  select * into v_state
+    from public.clinic_state
+   where service_date = v_booking.service_date
+   for update;
+
+  select count(*) into v_confirmed_count
+    from public.bookings
+   where service_date = v_booking.service_date
+     and token_number is not null;
+
+  v_next_token := v_confirmed_count + 1;
+
+  if v_state.auto_approve
+     and not v_duplicate_phone
+     and v_paid_count < 5
+     and v_next_token <= 45 then
+    update public.bookings
+       set status = 'CONFIRMED',
+           token_number = v_next_token,
+           razorpay_payment_id = p_payment_id,
+           payment_pending_expires_at = null,
+           updated_at = now()
+     where id = v_booking.id
+     returning * into v_booking;
+
+    update public.clinic_state
+       set next_token_number = greatest(next_token_number, v_next_token + 1),
+           updated_at = now()
+     where service_date = v_booking.service_date;
+
+    return v_booking;
+  end if;
+
   update public.bookings
      set status = case
-           when v_duplicate_phone or v_paid_count >= 5 then 'PAYMENT_REVIEW'
+           when v_duplicate_phone or v_paid_count >= 5 or v_next_token > 45
+             then 'PAYMENT_REVIEW'
            else 'AWAITING_RECEPTIONIST'
          end,
          razorpay_payment_id = p_payment_id,
@@ -497,13 +561,13 @@ begin
 end;
 $$;
 
-revoke all on function public.create_locked_booking(date, integer, text, text, text, text, text) from public, anon, authenticated;
+revoke all on function public.create_locked_booking(date, integer, text, text, text, text, text, integer, text, text, text) from public, anon, authenticated;
 revoke all on function public.record_captured_payment(text, text) from public, anon, authenticated;
 revoke all on function public.verify_paid_booking(uuid, text, text) from public, anon, authenticated;
 revoke all on function public.confirm_booking(uuid) from public, anon, authenticated;
 revoke all on function public.complete_booking(uuid) from public, anon, authenticated;
 revoke all on function public.advance_queue(date) from public, anon, authenticated;
-grant execute on function public.create_locked_booking(date, integer, text, text, text, text, text) to service_role;
+grant execute on function public.create_locked_booking(date, integer, text, text, text, text, text, integer, text, text, text) to service_role;
 grant execute on function public.record_captured_payment(text, text) to service_role;
 grant execute on function public.verify_paid_booking(uuid, text, text) to service_role;
 grant execute on function public.confirm_booking(uuid) to service_role;
