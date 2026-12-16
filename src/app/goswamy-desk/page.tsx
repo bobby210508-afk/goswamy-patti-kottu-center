@@ -106,12 +106,18 @@ export default function ReceptionistPage() {
           setAuthenticated(true);
         }
       })
-      .catch((sessionError: unknown) => {
-        console.error("Could not check receptionist session:", sessionError);
-        if (active) {
-          setError("Could not check the receptionist session. Check your connection and try again.");
-        }
-      })
+.catch((sessionError: unknown) => {
+  if (sessionError instanceof Error && sessionError.name === "AbortError") {
+    return;
+  }
+
+  console.error("Could not check receptionist session:", sessionError);
+
+  if (active) {
+    setError("Could not check the receptionist session. Check your connection and try again.");
+  }
+})
+
       .finally(() => {
         window.clearTimeout(timeout);
         if (active) setCheckingSession(false);
