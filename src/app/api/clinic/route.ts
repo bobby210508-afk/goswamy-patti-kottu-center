@@ -40,6 +40,51 @@ function json(body: unknown, status = 200) {
   return Response.json(body, { status });
 }
 
+function getMissingSupabaseConfig(): string[] {
+  return ["NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"].filter(
+    (name) => !process.env[name]?.trim()
+  );
+}
+
+function missingConfigResponse(names: string[]) {
+  return json(
+    {
+      error: `Clinic service is not configured. Set these Vercel environment variables: ${names.join(", ")}.`
+    },
+    503
+  );
+}
+
+function getRazorpayKeyId(): string | undefined {
+  return process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID || process.env.RAZORPAY_KEY_ID;
+}
+
+function getMissingRazorpayConfig(): string[] {
+  const missing: string[] = [];
+  if (isPlaceholderKey(getRazorpayKeyId())) missing.push("NEXT_PUBLIC_RAZORPAY_KEY_ID");
+  if (isPlaceholderKey(process.env.RAZORPAY_KEY_SECRET)) missing.push("RAZORPAY_KEY_SECRET");
+  return missing;
+}
+
+function withTimeout<T>(promise: PromiseLike<T>, timeoutMs: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(
+      () => reject(new Error("Clinic data request timed out.")),
+      timeoutMs
+    );
+    promise.then(
+      (value) => {
+        clearTimeout(timeout);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timeout);
+        reject(error);
+      }
+    );
+  });
+}
+
 function isPlaceholderKey(key: string | undefined): boolean {
   if (!key) return true;
   const normalized = key.trim().toLowerCase();
@@ -300,17 +345,23 @@ export async function GET(request: Request) {
     return json({ bookings: [] as Booking[], state: null, error: "A valid date is required." }, 400);
   }
 
+  const missingConfig = getMissingSupabaseConfig();
+  if (missingConfig.length) return missingConfigResponse(missingConfig);
+
   try {
     const supabase = getSupabaseAdmin();
     const isAdmin = await hasAdminSession();
-    const [bookingsResult, stateResult] = await Promise.all([
-      getBookingsForDate(supabase, date, PAID_STATUSES),
-      supabase
-        .from("clinic_state")
-        .select("*")
-        .eq("id", 1)
-        .maybeSingle()
-    ]);
+    const [bookingsResult, stateResult] = await withTimeout(
+      Promise.all([
+        getBookingsForDate(supabase, date, PAID_STATUSES),
+        supabase
+          .from("clinic_state")
+          .select("*")
+          .eq("id", 1)
+          .maybeSingle()
+      ]),
+      10000
+    );
 
     if (bookingsResult.error) {
       console.error("Could not load paid clinic bookings:", bookingsResult.error);
@@ -326,11 +377,23 @@ export async function GET(request: Request) {
 
     let resolvedStateResult = stateResult;
     if (stateResult.error?.code === "42703") {
-      resolvedStateResult = await supabase
-        .from("clinic_state")
-        .select("*")
-        .eq("service_date", date)
-        .maybeSingle();
+      resolvedStateResult = await withTimeout(
+        supabase
+          .from("clinic_state")
+          .select("*")
+          .eq("service_date", date)
+          .maybeSingle(),
+        10000
+      );
+    }
+    if (resolvedStateResult.error) {
+      console.error("Could not load clinic state:", resolvedStateResult.error);
+      return json(
+        {
+          error: "Clinic availability is temporarily unavailable. Please try again."
+        },
+        503
+      );
     }
 
     const bookings = bookingsResult.bookings
@@ -372,16 +435,15 @@ export async function GET(request: Request) {
     return json({ bookings: responseBookings, state });
   } catch (error) {
     console.error("Clinic GET failed:", error);
-    return json({
-      bookings: [] as Booking[],
-      state: {
-        id: 1,
-        current_serving_token: 0,
-        doctor_delay_mins: 0,
-        is_open: true,
-        auto_approve: true
-      } as ClinicState
-    });
+    return json(
+      {
+        error:
+          error instanceof Error && error.message === "Clinic data request timed out."
+            ? "Clinic data took too long to load. Please try again."
+            : "Clinic availability could not be loaded. Please try again."
+      },
+      503
+    );
   }
 }
 
@@ -419,6 +481,11 @@ export async function POST(request: Request) {
     return json({ success: true });
   }
 
+  const missingSupabaseConfig = getMissingSupabaseConfig();
+  if (missingSupabaseConfig.length) {
+    return missingConfigResponse(missingSupabaseConfig);
+  }
+
   try {
     const supabase = getSupabaseAdmin();
 
@@ -440,6 +507,24 @@ export async function POST(request: Request) {
     }
 
     if (action === "CREATE_BOOKING") {
+      const keyId = getRazorpayKeyId();
+      const keySecret = process.env.RAZORPAY_KEY_SECRET;
+      const missingPaymentConfig = getMissingRazorpayConfig();
+      if (
+        missingPaymentConfig.length ||
+        !keyId ||
+        !keySecret ||
+        isPlaceholderKey(keyId) ||
+        isPlaceholderKey(keySecret)
+      ) {
+        return json(
+          {
+            error: `Payment checkout is not configured. Set these Vercel environment variables: ${missingPaymentConfig.join(", ")}.`
+          },
+          503
+        );
+      }
+
       const bookingDate = safeText(body.bookingDate);
       const slotHour = Number(body.slotHour);
       const patientName = safeText(body.patientName).trim();
@@ -523,12 +608,6 @@ export async function POST(request: Request) {
         if (cleanupError) {
           console.error("Could not clean abandoned payment reservations:", cleanupError);
         }
-      }
-
-      const keyId = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
-      const keySecret = process.env.RAZORPAY_KEY_SECRET;
-      if (isPlaceholderKey(keyId) || !keySecret || isPlaceholderKey(keySecret)) {
-        return json({ error: "Razorpay payment configuration is unavailable." }, 503);
       }
 
       const createLockedBooking = async () => {
@@ -646,9 +725,15 @@ export async function POST(request: Request) {
       }
 
       const secret = process.env.RAZORPAY_KEY_SECRET;
-      const keyId = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
-      if (!secret || isPlaceholderKey(secret) || isPlaceholderKey(keyId)) {
-        return json({ error: "Razorpay verification is not configured." }, 500);
+      const keyId = getRazorpayKeyId();
+      const missingPaymentConfig = getMissingRazorpayConfig();
+      if (missingPaymentConfig.length || !secret || !keyId) {
+        return json(
+          {
+            error: `Payment verification is not configured. Set these Vercel environment variables: ${missingPaymentConfig.join(", ")}.`
+          },
+          503
+        );
       }
 
       if (!/^[a-f0-9]{64}$/i.test(razorpaySignature)) {

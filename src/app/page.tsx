@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { fetchClinicAvailability } from "@/lib/clinic-fetch";
 import { useIndiaClock } from "@/lib/use-india-clock";
 import {
   CalendarDays,
@@ -61,12 +62,17 @@ async function readJson(response: Response): Promise<Record<string, unknown>> {
 }
 
 async function loadRazorpay(): Promise<boolean> {
+  if (typeof window === "undefined") return false;
   if (window.Razorpay) return true;
   let script = document.querySelector<HTMLScriptElement>(
     'script[src="https://checkout.razorpay.com/v1/checkout.js"]'
   );
-  if (script?.dataset.loaded === "true" || script?.dataset.failed === "true") {
+  if (script?.dataset.loaded === "true") {
     return Boolean(window.Razorpay);
+  }
+  if (script?.dataset.failed === "true") {
+    script.remove();
+    script = null;
   }
   if (!script) {
     script = document.createElement("script");
@@ -75,22 +81,23 @@ async function loadRazorpay(): Promise<boolean> {
     document.head.appendChild(script);
   }
   return new Promise((resolve) => {
-    script?.addEventListener(
-      "load",
-      () => {
-        if (script) script.dataset.loaded = "true";
-        resolve(Boolean(window.Razorpay));
-      },
-      { once: true }
-    );
-    script?.addEventListener(
-      "error",
-      () => {
-        if (script) script.dataset.failed = "true";
-        resolve(false);
-      },
-      { once: true }
-    );
+    function finish(loaded: boolean) {
+      window.clearTimeout(timeout);
+      script?.removeEventListener("load", handleLoad);
+      script?.removeEventListener("error", handleError);
+      resolve(loaded && typeof window !== "undefined" && Boolean(window.Razorpay));
+    }
+    function handleLoad() {
+      if (script) script.dataset.loaded = "true";
+      finish(true);
+    }
+    function handleError() {
+      if (script) script.dataset.failed = "true";
+      finish(false);
+    }
+    const timeout = window.setTimeout(() => finish(false), 20000);
+    script?.addEventListener("load", handleLoad, { once: true });
+    script?.addEventListener("error", handleError, { once: true });
   });
 }
 
@@ -123,15 +130,7 @@ export default function BookingPage() {
   const refresh = useCallback(async () => {
     if (!serviceDate) return;
     try {
-      const response = await fetch(`/api/clinic?date=${encodeURIComponent(serviceDate)}`, {
-        cache: "no-store"
-      });
-      const result = await readJson(response);
-      if (!response.ok) {
-        throw new Error(
-          typeof result.error === "string" ? result.error : "Clinic availability is unavailable."
-        );
-      }
+      const result = await fetchClinicAvailability(serviceDate);
       setClinic({
         bookings: Array.isArray(result.bookings) ? (result.bookings as Booking[]) : [],
         state:
@@ -140,22 +139,57 @@ export default function BookingPage() {
             : null
       });
       setError("");
-    } catch {
-      setError("Clinic availability could not be loaded.");
+    } catch (refreshError) {
+      setError(
+        refreshError instanceof Error
+          ? refreshError.message
+          : "Clinic availability could not be loaded."
+      );
     } finally {
       setLoading(false);
     }
   }, [serviceDate]);
 
+  const refreshRef = useRef(refresh);
+
+  useEffect(() => {
+    refreshRef.current = refresh;
+  }, [refresh]);
+
   useEffect(() => {
     if (!serviceDate) return;
-    const first = window.setTimeout(() => void refresh(), 0);
-    const timer = window.setInterval(() => void refresh(), 15000);
-    return () => {
-      window.clearTimeout(first);
-      window.clearInterval(timer);
+    let timer: number | null = null;
+    const stopPolling = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
     };
-  }, [refresh, serviceDate]);
+    const startPolling = () => {
+      if (!document.hidden && timer === null) {
+        timer = window.setInterval(() => void refreshRef.current(), 20000);
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stopPolling();
+      } else {
+        void refreshRef.current();
+        startPolling();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    if (!document.hidden) {
+      void refreshRef.current();
+      startPolling();
+    }
+
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      stopPolling();
+    };
+  }, [serviceDate]);
 
   const occupiedByHour = useMemo(() => {
     const result = new Map<number, number>();
@@ -217,7 +251,11 @@ export default function BookingPage() {
       setConfirmedBookingId(result.bookingId);
 
       const loaded = await loadRazorpay();
-      if (!loaded || !window.Razorpay) throw new Error("Razorpay checkout could not be loaded.");
+      if (!loaded || typeof window === "undefined" || !window.Razorpay) {
+        throw new Error(
+          "Razorpay checkout is still loading or could not connect. Check your internet connection and try again."
+        );
+      }
       if (
         typeof result.keyId !== "string" ||
         typeof result.orderId !== "string" ||
@@ -234,6 +272,9 @@ export default function BookingPage() {
         order_id: result.orderId,
         prefill: { name: patientName, contact: `+91${phone}` },
         theme: { color: "#117c6b" },
+        config: { display: { language: "en" } },
+        timeout: 300,
+        retry: { enabled: true },
         handler: async (response) => {
           paymentHandlerStarted = true;
           setSubmitting(true);
@@ -317,8 +358,8 @@ export default function BookingPage() {
 
   return (
     <main className="mx-auto max-w-6xl px-4 pb-12 pt-5 sm:px-6">
-      <header className="flex items-center justify-between py-3">
-        <Link href="/" className="flex items-center gap-3">
+      <header className="flex items-center justify-between gap-3 py-3">
+        <Link href="/" className="flex min-w-0 items-center gap-3">
           <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-clinic-600 text-white">
             <HeartPulse size={22} />
           </span>
@@ -328,6 +369,17 @@ export default function BookingPage() {
           Receptionist
         </Link>
       </header>
+
+      {error && (
+        <div role="alert" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700">
+          <span>{error}</span>
+          {!clinic.state && (
+            <button type="button" onClick={() => { setLoading(true); void refresh(); }} className="rounded-lg border border-rose-200 px-4 py-2 font-semibold">
+              Retry
+            </button>
+          )}
+        </div>
+      )}
 
       <section className="mt-7 rounded-[2rem] bg-clinic-900 p-6 text-white shadow-card sm:p-8">
         <div className="flex flex-col justify-between gap-5 md:flex-row md:items-center">
@@ -390,7 +442,7 @@ export default function BookingPage() {
               setConfirmation("");
               setConfirmedToken(null);
             }}
-            className="mt-2 w-full rounded-xl border border-slate-200 px-4 py-3"
+            className="mt-2 block min-h-11 w-full min-w-0 rounded-xl border border-slate-200 px-4 py-3 text-base"
           />
           <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3">
             {SLOT_HOURS.map((hour) => {
@@ -447,7 +499,7 @@ export default function BookingPage() {
           <form onSubmit={submit} className="mt-5 space-y-4">
             <div>
               <label htmlFor="patient-name" className="text-sm font-semibold">Patient Full Name</label>
-              <input id="patient-name" required minLength={2} value={patientName} onChange={(event) => setPatientName(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3" placeholder="Full name" />
+              <input id="patient-name" required minLength={2} value={patientName} onChange={(event) => setPatientName(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3 text-base" placeholder="Full name" />
             </div>
             <div>
               <label htmlFor="patient-age" className="text-sm font-semibold">Age / వయస్సు</label>
@@ -460,7 +512,7 @@ export default function BookingPage() {
                 inputMode="numeric"
                 value={age}
                 onChange={(event) => setAge(event.target.value)}
-                className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3"
+                className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3 text-base"
                 placeholder="Age"
               />
             </div>
@@ -468,7 +520,7 @@ export default function BookingPage() {
               <label htmlFor="phone" className="text-sm font-semibold">WhatsApp Phone (+91)</label>
               <div className="mt-1.5 flex rounded-xl border border-slate-200">
                 <span className="flex items-center border-r px-3 text-sm font-semibold">+91</span>
-                <input id="phone" required inputMode="numeric" pattern="[6-9][0-9]{9}" maxLength={10} value={phone} onChange={(event) => setPhone(event.target.value.replace(/\D/g, "").slice(0, 10))} className="min-w-0 flex-1 px-4 py-3 outline-none" placeholder="10-digit mobile number" />
+                <input id="phone" required inputMode="numeric" pattern="[6-9][0-9]{9}" maxLength={10} value={phone} onChange={(event) => setPhone(event.target.value.replace(/\D/g, "").slice(0, 10))} className="min-h-11 min-w-0 flex-1 px-4 py-3 text-base outline-none" placeholder="10-digit mobile number" />
               </div>
             </div>
             <div>
@@ -480,7 +532,7 @@ export default function BookingPage() {
                 maxLength={150}
                 value={place}
                 onChange={(event) => setPlace(event.target.value)}
-                className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3"
+                className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3 text-base"
                 placeholder="Place / Village / Town (e.g., Jakkampudi, Vijayawada)"
               />
             </div>
@@ -546,16 +598,15 @@ export default function BookingPage() {
             </fieldset>
             <div>
               <label htmlFor="pain-type" className="text-sm font-semibold">Pain Type</label>
-              <select id="pain-type" required value={painType} onChange={(event) => setPainType(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3">
+              <select id="pain-type" required value={painType} onChange={(event) => setPainType(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3 text-base">
                 <option value="">Select pain level</option>
                 {PAIN_TYPES.map((type) => <option key={type}>{type}</option>)}
               </select>
             </div>
             <div>
               <label htmlFor="visit-reason" className="text-sm font-semibold">Visit Reason</label>
-              <textarea id="visit-reason" required minLength={2} rows={3} value={visitReason} onChange={(event) => setVisitReason(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3" />
+              <textarea id="visit-reason" required minLength={2} rows={3} value={visitReason} onChange={(event) => setVisitReason(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 px-4 py-3 text-base" />
             </div>
-            {error && <p role="alert" className="rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700">{error}</p>}
             <button type="submit" disabled={submitting || selectedSlot === null} className="flex w-full items-center justify-center gap-2 rounded-xl bg-clinic-600 px-5 py-3.5 font-semibold text-white disabled:bg-slate-300">
               {submitting ? <><LoaderCircle className="animate-spin" size={18} /> Processing…</> : "Continue to ₹11 payment"}
             </button>

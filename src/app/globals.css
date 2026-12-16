@@ -14,11 +14,13 @@
 
 html {
   min-height: 100%;
+  overflow-x: hidden;
   background: #f5f9f7;
 }
 
 body {
   min-height: 100vh;
+  overflow-x: hidden;
   margin: 0;
   color: var(--ink);
   background:
@@ -32,6 +34,17 @@ input,
 select,
 textarea {
   font: inherit;
+}
+
+button {
+  min-height: 44px;
+}
+
+input,
+select,
+textarea {
+  min-height: 44px;
+  font-size: 16px;
 }
 
 button:focus-visible,

@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { fetchClinicAvailability } from "@/lib/clinic-fetch";
 import { useIndiaClock } from "@/lib/use-india-clock";
 import {
   Check,
@@ -66,11 +67,7 @@ export default function ReceptionistPage() {
   const refresh = useCallback(async () => {
     if (!serviceDate) return;
     try {
-      const response = await fetch(`/api/clinic?date=${encodeURIComponent(serviceDate)}`, {
-        cache: "no-store"
-      });
-      const result = await readJson(response);
-      if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "Could not refresh.");
+      const result = await fetchClinicAvailability(serviceDate);
       setBookings(
         Array.isArray(result.bookings)
           ? (result.bookings as Booking[]).filter((booking) =>
@@ -87,12 +84,21 @@ export default function ReceptionistPage() {
     }
   }, [serviceDate]);
 
+  const refreshRef = useRef(refresh);
+
+  useEffect(() => {
+    refreshRef.current = refresh;
+  }, [refresh]);
+
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 10000);
     fetch("/api/clinic", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "ADMIN_SESSION" })
+      body: JSON.stringify({ action: "ADMIN_SESSION" }),
+      signal: controller.signal
     })
       .then(async (response) => {
         const result = await readJson(response);
@@ -102,25 +108,56 @@ export default function ReceptionistPage() {
       })
       .catch((sessionError: unknown) => {
         console.error("Could not check receptionist session:", sessionError);
+        if (active) {
+          setError("Could not check the receptionist session. Check your connection and try again.");
+        }
       })
       .finally(() => {
+        window.clearTimeout(timeout);
         if (active) setCheckingSession(false);
       });
     return () => {
       active = false;
+      controller.abort();
+      window.clearTimeout(timeout);
     };
   }, []);
 
   useEffect(() => {
     if (!authenticated) return;
     if (!serviceDate) return;
-    const first = window.setTimeout(() => void refresh(), 0);
-    const timer = window.setInterval(() => void refresh(), 15000);
-    return () => {
-      window.clearTimeout(first);
-      window.clearInterval(timer);
+    let timer: number | null = null;
+    const stopPolling = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
     };
-  }, [authenticated, refresh, serviceDate]);
+    const startPolling = () => {
+      if (!document.hidden && timer === null) {
+        timer = window.setInterval(() => void refreshRef.current(), 20000);
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stopPolling();
+      } else {
+        void refreshRef.current();
+        startPolling();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    if (!document.hidden) {
+      void refreshRef.current();
+      startPolling();
+    }
+
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      stopPolling();
+    };
+  }, [authenticated, serviceDate]);
 
   async function login(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -260,7 +297,7 @@ export default function ReceptionistPage() {
   if (!authenticated) {
     return (
       <main className="flex min-h-screen items-center justify-center px-4">
-        <section className="w-full max-w-md rounded-[2rem] border border-slate-100 bg-white p-7 shadow-card">
+        <section className="w-full max-w-md rounded-[2rem] border border-slate-100 bg-white p-5 shadow-card sm:p-7">
           <Link href="/" className="text-sm font-semibold text-slate-500">← Patient booking</Link>
           <div className="mt-7 flex h-12 w-12 items-center justify-center rounded-2xl bg-clinic-50 text-clinic-600">
             <ShieldCheck size={24} />
@@ -274,7 +311,7 @@ export default function ReceptionistPage() {
               required
               value={pin}
               onChange={(event) => setPin(event.target.value)}
-              className="w-full rounded-xl border border-slate-200 px-4 py-3"
+              className="w-full rounded-xl border border-slate-200 px-4 py-3 text-base"
               placeholder="Enter PIN"
             />
             {error && <p role="alert" className="text-sm text-rose-700">{error}</p>}
@@ -295,8 +332,8 @@ export default function ReceptionistPage() {
 
   return (
     <main className="mx-auto max-w-7xl px-4 pb-12 pt-5 sm:px-6">
-      <header className="flex items-center justify-between py-3">
-        <Link href="/" className="flex items-center gap-3">
+      <header className="flex flex-col items-stretch justify-between gap-3 py-3 sm:flex-row sm:items-center">
+        <Link href="/" className="flex min-w-0 items-center gap-3">
           <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-clinic-600 text-white">
             <HeartPulse size={22} />
           </span>
@@ -305,13 +342,13 @@ export default function ReceptionistPage() {
             <span className="block text-xs text-slate-500">Receptionist command center</span>
           </span>
         </Link>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={() => void toggleAutoApprove()}
             disabled={busy === "autoApprove"}
             aria-pressed={state?.auto_approve ?? true}
-            className={`inline-flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-bold ${
+            className={`inline-flex min-h-11 items-center gap-2 rounded-full border px-3 py-2 text-xs font-bold ${
               state?.auto_approve ?? true
                 ? "border-emerald-200 bg-emerald-50 text-emerald-700"
                 : "border-slate-200 bg-slate-100 text-slate-600"
@@ -324,7 +361,7 @@ export default function ReceptionistPage() {
             />
             Auto-Approve: {state?.auto_approve ?? true ? "ON" : "OFF"}
           </button>
-          <button type="button" onClick={() => void logout()} className="text-sm font-semibold text-slate-600">
+          <button type="button" onClick={() => void logout()} className="min-h-11 rounded-lg px-3 text-sm font-semibold text-slate-600">
             Sign out
           </button>
         </div>
@@ -346,7 +383,7 @@ export default function ReceptionistPage() {
                 setState(null);
                 setLoadingData(true);
               }}
-              className="rounded-xl border border-white/10 bg-white px-3 py-3 text-slate-800"
+              className="min-h-11 w-full min-w-0 rounded-xl border border-white/10 bg-white px-3 py-3 text-base text-slate-800 sm:w-auto"
               aria-label="Queue date"
             />
             <button type="button" onClick={() => void advanceQueue()} disabled={busy === "queue"} className="inline-flex items-center gap-2 rounded-xl bg-white px-5 py-3 font-bold text-clinic-800 disabled:opacity-60">
