@@ -27,5 +27,11 @@ interface RazorpayCheckoutOptions {
 }
 
 interface RazorpayCheckoutInstance {
+  on(
+    event: "payment.failed",
+    handler: (response: {
+      error?: { description?: string; reason?: string; code?: string };
+    }) => void
+  ): void;
   open(): void;
 }

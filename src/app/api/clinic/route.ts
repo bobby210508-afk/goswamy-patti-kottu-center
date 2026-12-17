@@ -571,21 +571,21 @@ export async function POST(request: Request) {
     }
 
     if (action === "CREATE_BOOKING") {
-      const keyId = getRazorpayKeyId();
+      const keyId = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID?.trim();
       const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
-      const missingPaymentConfig = getMissingRazorpayConfig();
-      if (
-        missingPaymentConfig.length ||
-        !keyId ||
-        !keySecret ||
-        isPlaceholderKey(keyId) ||
-        isPlaceholderKey(keySecret)
-      ) {
+      const invalidKeys: string[] = [];
+      if (!keyId || isPlaceholderKey(keyId) || keyId.length < 14) {
+        invalidKeys.push("NEXT_PUBLIC_RAZORPAY_KEY_ID");
+      }
+      if (!keySecret || isPlaceholderKey(keySecret) || keySecret.length < 24) {
+        invalidKeys.push("RAZORPAY_KEY_SECRET");
+      }
+      if (invalidKeys.length) {
         return json(
           {
-            error: `Payment checkout is not configured. Set these Vercel environment variables: ${missingPaymentConfig.join(", ")}.`
+            error: `Fix ${invalidKeys.join(" and ")} in .env.local (and in the deployment environment). NEXT_PUBLIC_RAZORPAY_KEY_ID must be a valid Razorpay key and RAZORPAY_KEY_SECRET must be at least 24 characters.`
           },
-          503
+          500
         );
       }
 
@@ -763,7 +763,7 @@ export async function POST(request: Request) {
           bookingId,
           orderId: order.id,
           amount: 1100,
-          keyId: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID
+          keyId
         });
       } catch (error) {
         const { error: cleanupError } = await supabase

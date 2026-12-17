@@ -74,6 +74,10 @@ function loadRazorpayScript(): Promise<void> {
     let script = document.querySelector<HTMLScriptElement>(
       'script[src="https://checkout.razorpay.com/v1/checkout.js"]'
     );
+    if (script?.dataset.loaded === "true" && !window.Razorpay) {
+      script.remove();
+      script = null;
+    }
     if (script?.dataset.failed === "true") {
       script.remove();
       script = null;
@@ -119,11 +123,11 @@ function loadRazorpayScript(): Promise<void> {
     }
 
     function handleError() {
-      finish(
-        new Error(
-          "Razorpay checkout was blocked or could not load. Check your connection or content blocker, then try again."
-        )
+      const error = new Error(
+        "Razorpay checkout was blocked or could not load. Check your network or disable ad-blockers/content blockers, then try again."
       );
+      window.alert(error.message);
+      finish(error);
     }
 
     script.addEventListener("load", handleLoad, { once: true });
@@ -340,28 +344,35 @@ export default function BookingPage() {
       setConfirmedBookingId(result.bookingId);
 
       const data = result;
-      const keyId =
-        (typeof data.keyId === "string" && data.keyId ? data.keyId : undefined) ||
+      const orderId =
+        (typeof data.orderId === "string" ? data.orderId : "") ||
+        (typeof data.order_id === "string" ? data.order_id : "");
+      const key =
+        (typeof data.keyId === "string" ? data.keyId : "") ||
         process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
+      if (!orderId) {
+        throw new Error("Razorpay order_id is missing.");
+      }
+      if (!key) {
+        throw new Error("Razorpay key is missing.");
+      }
       if (typeof window === "undefined" || !window.Razorpay) {
         throw new Error(
           "Razorpay checkout did not initialize. Check your connection or content blocker, then try again."
         );
       }
       if (
-        typeof keyId !== "string" ||
-        typeof result.orderId !== "string" ||
         typeof result.amount !== "number"
       ) {
         throw new Error("Payment checkout details are incomplete.");
       }
       const checkout = new window.Razorpay({
-        key: keyId,
+        key,
         amount: result.amount,
         currency: typeof result.currency === "string" ? result.currency : "INR",
         name: "Goswamy Patti Kottu Center",
         description: "Clinic appointment booking fee",
-        order_id: result.orderId,
+        order_id: orderId,
         prefill: { name: patientName, contact: `+91${phone}` },
         theme: { color: "#117c6b" },
         config: { display: { language: "en" } },
@@ -421,18 +432,27 @@ export default function BookingPage() {
           }
         }
       });
+      checkout.on("payment.failed", (response) => {
+        const description =
+          response.error?.description ||
+          response.error?.reason ||
+          "Razorpay payment failed.";
+        setCheckoutError(description);
+        setError(description);
+        setSubmitting(false);
+      });
       if (typeof window.Razorpay !== "function") {
         throw new Error(
           "Razorpay checkout did not initialize. Check your connection or content blocker, then try again."
         );
       }
       checkout.open();
-    } catch (bookingError) {
+    } catch (err) {
       if (pendingBookingId && !paymentHandlerStarted) {
         await cancelPendingBooking(pendingBookingId);
       }
-      const message =
-        bookingError instanceof Error ? bookingError.message : "Booking failed.";
+      const details = err instanceof Error ? err.message : String(err);
+      const message = `Payment checkout could not be started: ${details}`;
       setCheckoutError(message);
       setError(message);
       setSubmitting(false);
