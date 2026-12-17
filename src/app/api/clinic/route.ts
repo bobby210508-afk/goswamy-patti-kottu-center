@@ -56,13 +56,15 @@ function missingConfigResponse(names: string[]) {
 }
 
 function getRazorpayKeyId(): string | undefined {
-  return process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID || process.env.RAZORPAY_KEY_ID;
+  return (process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID || process.env.RAZORPAY_KEY_ID)?.trim();
 }
 
 function getMissingRazorpayConfig(): string[] {
   const missing: string[] = [];
   if (isPlaceholderKey(getRazorpayKeyId())) missing.push("NEXT_PUBLIC_RAZORPAY_KEY_ID");
-  if (isPlaceholderKey(process.env.RAZORPAY_KEY_SECRET)) missing.push("RAZORPAY_KEY_SECRET");
+  if (isPlaceholderKey(process.env.RAZORPAY_KEY_SECRET?.trim())) {
+    missing.push("RAZORPAY_KEY_SECRET");
+  }
   return missing;
 }
 
@@ -112,6 +114,68 @@ function bookingIdFromRpc(value: unknown): string | null {
 
 function safeText(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+function getUpstreamErrorDetails(error: unknown): Record<string, string | number> {
+  const details: Record<string, string | number> = {};
+  if (error instanceof Error) {
+    details.name = error.name;
+    details.message = error.message;
+  }
+  if (!error || typeof error !== "object") {
+    if (!details.message) details.message = String(error);
+    return details;
+  }
+
+  const record = error as Record<string, unknown>;
+  const providerError =
+    record.error && typeof record.error === "object"
+      ? (record.error as Record<string, unknown>)
+      : null;
+  for (const [target, source] of [
+    ["code", record.code ?? providerError?.code],
+    ["statusCode", record.statusCode],
+    ["details", record.details ?? providerError?.details],
+    ["hint", record.hint ?? providerError?.hint],
+    ["description", record.description ?? providerError?.description],
+    ["field", providerError?.field],
+    ["source", providerError?.source],
+    ["step", providerError?.step],
+    ["reason", providerError?.reason]
+  ] as const) {
+    if (typeof source === "string" || typeof source === "number") {
+      details[target] = source;
+    }
+  }
+  if (!details.message) {
+    const message = record.message ?? providerError?.message;
+    if (typeof message === "string") details.message = message;
+  }
+  return details;
+}
+
+function getRazorpayOrderError(error: unknown): string {
+  if (!error || typeof error !== "object") {
+    return typeof error === "string" && error.trim()
+      ? error
+      : "Payment checkout could not be started.";
+  }
+
+  const record = error as Record<string, unknown>;
+  const providerError =
+    record.error && typeof record.error === "object"
+      ? (record.error as Record<string, unknown>)
+      : null;
+  if (typeof providerError?.description === "string" && providerError.description.trim()) {
+    return providerError.description;
+  }
+  if (typeof record.message === "string" && record.message.trim()) {
+    return record.message;
+  }
+  if (error instanceof Error && error.message.trim()) {
+    return error.message;
+  }
+  return "Payment checkout could not be started.";
 }
 
 const PAID_STATUSES = ["AWAITING_RECEPTIONIST", "CONFIRMED", "COMPLETED"] as const;
@@ -508,7 +572,7 @@ export async function POST(request: Request) {
 
     if (action === "CREATE_BOOKING") {
       const keyId = getRazorpayKeyId();
-      const keySecret = process.env.RAZORPAY_KEY_SECRET;
+      const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
       const missingPaymentConfig = getMissingRazorpayConfig();
       if (
         missingPaymentConfig.length ||
@@ -677,6 +741,7 @@ export async function POST(request: Request) {
         return json({ error: "Slot was reserved but no booking ID was returned." }, 500);
       }
 
+      let checkoutStep = "creating the Razorpay order";
       try {
         const razorpay = new Razorpay({ key_id: keyId, key_secret: keySecret });
         const order = await razorpay.orders.create({
@@ -684,6 +749,7 @@ export async function POST(request: Request) {
           currency: "INR",
           receipt: `clinic_${bookingId.replace(/-/g, "").slice(0, 32)}`
         });
+        checkoutStep = "saving the Razorpay order to Supabase";
         const { data: savedOrderRows, error: orderSaveError } = await supabase
           .from("bookings")
           .update({ razorpay_order_id: order.id })
@@ -697,8 +763,7 @@ export async function POST(request: Request) {
           bookingId,
           orderId: order.id,
           amount: 1100,
-          currency: "INR",
-          keyId
+          keyId: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID
         });
       } catch (error) {
         const { error: cleanupError } = await supabase
@@ -709,8 +774,21 @@ export async function POST(request: Request) {
         if (cleanupError) {
           console.error("Could not remove reservation after order creation failure:", cleanupError);
         }
-        console.error("Razorpay order creation failed:", error);
-        return json({ error: "Payment checkout could not be started." }, 502);
+        const upstreamError = getUpstreamErrorDetails(error);
+        console.error("Payment checkout could not be started:", {
+          step: checkoutStep,
+          ...upstreamError
+        });
+        const checkoutError =
+          checkoutStep === "creating the Razorpay order"
+            ? getRazorpayOrderError(error)
+            : "Payment checkout could not be started.";
+        return json(
+          {
+            error: checkoutError
+          },
+          502
+        );
       }
     }
 
@@ -724,7 +802,7 @@ export async function POST(request: Request) {
         return json({ error: "Missing payment verification details." }, 400);
       }
 
-      const secret = process.env.RAZORPAY_KEY_SECRET;
+      const secret = process.env.RAZORPAY_KEY_SECRET?.trim();
       const keyId = getRazorpayKeyId();
       const missingPaymentConfig = getMissingRazorpayConfig();
       if (missingPaymentConfig.length || !secret || !keyId) {

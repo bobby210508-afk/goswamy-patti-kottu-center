@@ -61,44 +61,115 @@ async function readJson(response: Response): Promise<Record<string, unknown>> {
   }
 }
 
-async function loadRazorpay(): Promise<boolean> {
-  if (typeof window === "undefined") return false;
-  if (window.Razorpay) return true;
-  let script = document.querySelector<HTMLScriptElement>(
-    'script[src="https://checkout.razorpay.com/v1/checkout.js"]'
-  );
-  if (script?.dataset.loaded === "true") {
-    return Boolean(window.Razorpay);
+let razorpayScriptPromise: Promise<void> | null = null;
+
+function loadRazorpayScript(): Promise<void> {
+  if (typeof window === "undefined") {
+    return Promise.reject(new Error("Razorpay checkout is only available in a browser."));
   }
-  if (script?.dataset.failed === "true") {
-    script.remove();
-    script = null;
-  }
-  if (!script) {
-    script = document.createElement("script");
-    script.src = "https://checkout.razorpay.com/v1/checkout.js";
-    script.async = true;
-    document.head.appendChild(script);
-  }
-  return new Promise((resolve) => {
-    function finish(loaded: boolean) {
+  if (window.Razorpay) return Promise.resolve();
+  if (razorpayScriptPromise) return razorpayScriptPromise;
+
+  const loadPromise = new Promise<void>((resolve, reject) => {
+    let script = document.querySelector<HTMLScriptElement>(
+      'script[src="https://checkout.razorpay.com/v1/checkout.js"]'
+    );
+    if (script?.dataset.failed === "true") {
+      script.remove();
+      script = null;
+    }
+
+    const isNewScript = !script;
+    if (!script) {
+      script = document.createElement("script");
+      script.src = "https://checkout.razorpay.com/v1/checkout.js";
+      script.async = true;
+    }
+
+    let settled = false;
+    const timeout = window.setTimeout(() => {
+      finish(
+        new Error(
+          "Razorpay checkout did not load. Check your connection or disable any content blocker, then try again."
+        )
+      );
+    }, 20000);
+
+    function finish(error?: Error) {
+      if (settled) return;
+      settled = true;
       window.clearTimeout(timeout);
       script?.removeEventListener("load", handleLoad);
       script?.removeEventListener("error", handleError);
-      resolve(loaded && typeof window !== "undefined" && Boolean(window.Razorpay));
+      if (error) {
+        if (script) script.dataset.failed = "true";
+        reject(error);
+      } else {
+        if (script) script.dataset.loaded = "true";
+        resolve();
+      }
     }
+
     function handleLoad() {
-      if (script) script.dataset.loaded = "true";
-      finish(true);
+      if (!window.Razorpay) {
+        finish(new Error("Razorpay checkout loaded without initializing. Please try again."));
+        return;
+      }
+      finish();
     }
+
     function handleError() {
-      if (script) script.dataset.failed = "true";
-      finish(false);
+      finish(
+        new Error(
+          "Razorpay checkout was blocked or could not load. Check your connection or content blocker, then try again."
+        )
+      );
     }
-    const timeout = window.setTimeout(() => finish(false), 20000);
-    script?.addEventListener("load", handleLoad, { once: true });
-    script?.addEventListener("error", handleError, { once: true });
+
+    script.addEventListener("load", handleLoad, { once: true });
+    script.addEventListener("error", handleError, { once: true });
+    if (window.Razorpay) {
+      finish();
+    } else if (isNewScript) {
+      document.head.appendChild(script);
+    }
   });
+
+  razorpayScriptPromise = loadPromise.catch((error: unknown) => {
+    razorpayScriptPromise = null;
+    throw error;
+  });
+  return razorpayScriptPromise;
+}
+
+function getApiErrorMessage(result: Record<string, unknown>, fallback: string): string {
+  const message = typeof result.error === "string" ? result.error : fallback;
+  const details = result.details;
+  if (typeof details === "string" && details.trim()) return `${message} ${details}`;
+  if (!details || typeof details !== "object") return message;
+
+  const detailRecord = details as Record<string, unknown>;
+  const upstream =
+    detailRecord.upstream && typeof detailRecord.upstream === "object"
+      ? (detailRecord.upstream as Record<string, unknown>)
+      : null;
+  const detailText = [
+    typeof detailRecord.step === "string" ? detailRecord.step : null,
+    typeof upstream?.message === "string" ? upstream.message : null,
+    typeof upstream?.description === "string" ? upstream.description : null,
+    typeof upstream?.hint === "string" ? upstream.hint : null,
+    typeof upstream?.details === "string" ? upstream.details : null,
+    typeof upstream?.field === "string" ? `field ${upstream.field}` : null,
+    typeof upstream?.reason === "string" ? upstream.reason : null,
+    typeof upstream?.code === "string" || typeof upstream?.code === "number"
+      ? `code ${upstream.code}`
+      : null,
+    typeof upstream?.statusCode === "number" ? `HTTP ${upstream.statusCode}` : null
+  ]
+    .filter((part): part is string => Boolean(part))
+    .join(" — ");
+
+  return detailText ? `${message} ${detailText}` : message;
 }
 
 export default function BookingPage() {
@@ -123,9 +194,21 @@ export default function BookingPage() {
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  const [checkoutError, setCheckoutError] = useState("");
   const [confirmation, setConfirmation] = useState("");
   const [confirmedToken, setConfirmedToken] = useState<number | null>(null);
   const [confirmedBookingId, setConfirmedBookingId] = useState("");
+
+  useEffect(() => {
+    void loadRazorpayScript().catch((loadError: unknown) => {
+      const message =
+        loadError instanceof Error
+          ? loadError.message
+          : "Razorpay checkout could not be loaded.";
+      console.error("Could not preload Razorpay checkout:", loadError);
+      setCheckoutError(message);
+    });
+  }, []);
 
   const refresh = useCallback(async () => {
     if (!serviceDate) return;
@@ -203,6 +286,7 @@ export default function BookingPage() {
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
+    setCheckoutError("");
     setConfirmation("");
     setConfirmedToken(null);
     setConfirmedBookingId("");
@@ -224,6 +308,7 @@ export default function BookingPage() {
     let pendingBookingId: string | null = null;
     let paymentHandlerStarted = false;
     try {
+      await loadRazorpayScript();
       const response = await fetch("/api/clinic", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -243,30 +328,37 @@ export default function BookingPage() {
         })
       });
       const result = await readJson(response);
-      if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : "Booking failed.");
+      if (!response.ok) {
+        throw new Error(
+          typeof result.error === "string" ? result.error : "Booking failed."
+        );
+      }
       if (typeof result.bookingId !== "string") {
         throw new Error("The server did not return a booking reference.");
       }
       pendingBookingId = result.bookingId;
       setConfirmedBookingId(result.bookingId);
 
-      const loaded = await loadRazorpay();
-      if (!loaded || typeof window === "undefined" || !window.Razorpay) {
+      const data = result;
+      const keyId =
+        (typeof data.keyId === "string" && data.keyId ? data.keyId : undefined) ||
+        process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
+      if (typeof window === "undefined" || !window.Razorpay) {
         throw new Error(
-          "Razorpay checkout is still loading or could not connect. Check your internet connection and try again."
+          "Razorpay checkout did not initialize. Check your connection or content blocker, then try again."
         );
       }
       if (
-        typeof result.keyId !== "string" ||
+        typeof keyId !== "string" ||
         typeof result.orderId !== "string" ||
         typeof result.amount !== "number"
       ) {
         throw new Error("Payment checkout details are incomplete.");
       }
       const checkout = new window.Razorpay({
-        key: result.keyId,
+        key: keyId,
         amount: result.amount,
-        currency: "INR",
+        currency: typeof result.currency === "string" ? result.currency : "INR",
         name: "Goswamy Patti Kottu Center",
         description: "Clinic appointment booking fee",
         order_id: result.orderId,
@@ -292,11 +384,7 @@ export default function BookingPage() {
             });
             const verification = await readJson(verifyResponse);
             if (!verifyResponse.ok) {
-              throw new Error(
-                typeof verification.error === "string"
-                  ? verification.error
-                  : "Payment verification failed."
-              );
+              throw new Error(getApiErrorMessage(verification, "Payment verification failed."));
             }
             if (
               typeof verification.tokenNumber === "number" &&
@@ -333,12 +421,20 @@ export default function BookingPage() {
           }
         }
       });
+      if (typeof window.Razorpay !== "function") {
+        throw new Error(
+          "Razorpay checkout did not initialize. Check your connection or content blocker, then try again."
+        );
+      }
       checkout.open();
     } catch (bookingError) {
       if (pendingBookingId && !paymentHandlerStarted) {
         await cancelPendingBooking(pendingBookingId);
       }
-      setError(bookingError instanceof Error ? bookingError.message : "Booking failed.");
+      const message =
+        bookingError instanceof Error ? bookingError.message : "Booking failed.";
+      setCheckoutError(message);
+      setError(message);
       setSubmitting(false);
     }
   }
@@ -370,9 +466,9 @@ export default function BookingPage() {
         </Link>
       </header>
 
-      {error && (
+      {(error || checkoutError) && (
         <div role="alert" className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700">
-          <span>{error}</span>
+          <span>{error || checkoutError}</span>
           {!clinic.state && (
             <button type="button" onClick={() => { setLoading(true); void refresh(); }} className="rounded-lg border border-rose-200 px-4 py-2 font-semibold">
               Retry
